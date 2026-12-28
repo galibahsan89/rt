@@ -1,10 +1,12 @@
 import os
+import gc
 import time
 import uuid
 import base64
 import shutil
 import tempfile
 import asyncio
+from collections import OrderedDict
 from typing import Dict, Any, Optional, List
 
 import httpx
@@ -12,11 +14,44 @@ import yt_dlp
 from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 
+# Cap Deno V8 heap so a single extraction never spikes past Render's 512 MB free tier
+os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=96")
+
 app = FastAPI()
 
 YT_API_BASE = "https://www.youtube.com/youtubei/v1"
-MEDIA_CACHE: Dict[str, Dict[str, Any]] = {}
-CACHE_TTL = 3600  # 1 hour
+MEDIA_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+VIDEO_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+CACHE_TTL = 3600       # 1 hour for media tokens
+VIDEO_CACHE_TTL = 600  # 10 min for extracted video metadata
+MAX_MEDIA_CACHE = 60
+MAX_VIDEO_CACHE = 20
+
+# Serialize yt-dlp + Deno extractions so 2+ requests never double-spike RAM
+EXTRACT_SEM = asyncio.Semaphore(1)
+
+# Single shared HTTP client instead of creating a new SSL pool on every request
+HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global HTTP_CLIENT
+    if HTTP_CLIENT is None or HTTP_CLIENT.is_closed:
+        limits = httpx.Limits(max_connections=16, max_keepalive_connections=6)
+        HTTP_CLIENT = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            limits=limits,
+        )
+    return HTTP_CLIENT
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    global HTTP_CLIENT
+    if HTTP_CLIENT is not None and not HTTP_CLIENT.is_closed:
+        await HTTP_CLIENT.aclose()
+
 
 DENO_PATH = shutil.which("deno") or "/usr/local/bin/deno"
 
@@ -30,7 +65,6 @@ if _cookies_b64:
     except Exception:
         pass
 if _cookies_env:
-    # Handle escaped \n if pasted into a single-line env var box
     if "\n" not in _cookies_env and "\\n" in _cookies_env:
         _cookies_env = _cookies_env.replace("\\n", "\n")
     lines = [ln for ln in _cookies_env.splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -44,18 +78,23 @@ if _cookies_env:
         COOKIE_FILE_PATH = path
 
 
-def _prune_cache() -> None:
+def _prune_caches() -> None:
     now = time.time()
-    expired = [k for k, v in MEDIA_CACHE.items() if now - v["ts"] > CACHE_TTL]
-    for k in expired:
+    for k in [k for k, v in MEDIA_CACHE.items() if now - v["ts"] > CACHE_TTL]:
         MEDIA_CACHE.pop(k, None)
+    while len(MEDIA_CACHE) > MAX_MEDIA_CACHE:
+        MEDIA_CACHE.popitem(last=False)
+
+    for k in [k for k, v in VIDEO_CACHE.items() if now - v["ts"] > VIDEO_CACHE_TTL]:
+        VIDEO_CACHE.pop(k, None)
+    while len(VIDEO_CACHE) > MAX_VIDEO_CACHE:
+        VIDEO_CACHE.popitem(last=False)
 
 
 def _extract_video(video_id: str) -> Dict[str, Any]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     js_rt = {"deno": {"path": DENO_PATH}} if os.path.exists(DENO_PATH) else {}
 
-    # Ordered fallback strategies: default (with Deno+EJS), then explicit clients
     attempts: List[Dict[str, Any]] = [
         {"use_cookies": True, "clients": None},
         {"use_cookies": True, "clients": ["tv", "web_embedded", "mweb"]},
@@ -86,9 +125,42 @@ def _extract_video(video_id: str) -> Dict[str, Any]:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             if info and info.get("formats"):
-                return info
+                # Keep only the minimal fields needed so huge storyboard/caption dicts can be freed immediately
+                slim = {
+                    "id": info.get("id", video_id),
+                    "title": info.get("title", ""),
+                    "uploader": info.get("uploader") or info.get("channel") or "",
+                    "duration": info.get("duration") or 0,
+                    "is_live": bool(info.get("is_live")),
+                    "formats": [
+                        {
+                            "format_id": f.get("format_id"),
+                            "url": f.get("url"),
+                            "protocol": f.get("protocol"),
+                            "vcodec": f.get("vcodec"),
+                            "acodec": f.get("acodec"),
+                            "ext": f.get("ext"),
+                            "height": f.get("height"),
+                            "width": f.get("width"),
+                            "fps": f.get("fps"),
+                            "tbr": f.get("tbr"),
+                            "vbr": f.get("vbr"),
+                            "abr": f.get("abr"),
+                            "asr": f.get("asr"),
+                            "audio_channels": f.get("audio_channels"),
+                            "filesize": f.get("filesize"),
+                            "filesize_approx": f.get("filesize_approx"),
+                            "http_headers": f.get("http_headers"),
+                        }
+                        for f in (info.get("formats") or [])
+                    ],
+                }
+                del info
+                gc.collect()
+                return slim
         except Exception as e:
             last_err = e
+            gc.collect()
             continue
 
     if last_err:
@@ -97,10 +169,10 @@ def _extract_video(video_id: str) -> Dict[str, Any]:
 
 
 def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, Any]:
-    _prune_cache()
+    _prune_caches()
     video_id = info.get("id", "")
     title = info.get("title", "")
-    author = info.get("uploader") or info.get("channel") or ""
+    author = info.get("uploader") or ""
     duration_s = int(info.get("duration") or 0)
     duration_ms = str(duration_s * 1000)
 
@@ -144,6 +216,7 @@ def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, 
             "headers": f.get("http_headers") or {},
             "ts": time.time(),
         }
+        MEDIA_CACHE.move_to_end(token)
         proxy_url = f"{public_base}/m/{token}?x=1"
         vcodec = f.get("vcodec") or "none"
         acodec = f.get("acodec") or "none"
@@ -177,6 +250,7 @@ def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, 
             entry["contentLength"] = str(int(clen))
         adaptive.append(entry)
 
+    _prune_caches()
     return {
         "playabilityStatus": {"status": "OK"},
         "videoDetails": {
@@ -194,22 +268,45 @@ def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, 
     }
 
 
+async def _get_or_extract_player(video_id: str, public_base: str) -> Dict[str, Any]:
+    _prune_caches()
+    cached = VIDEO_CACHE.get(video_id)
+    if cached and (time.time() - cached["ts"]) < VIDEO_CACHE_TTL:
+        VIDEO_CACHE.move_to_end(video_id)
+        return cached["data"]
+
+    async with EXTRACT_SEM:
+        # Re-check cache in case another request just extracted the same video
+        cached = VIDEO_CACHE.get(video_id)
+        if cached and (time.time() - cached["ts"]) < VIDEO_CACHE_TTL:
+            return cached["data"]
+        info = await asyncio.to_thread(_extract_video, video_id)
+        result = _build_player_response(info, public_base)
+        del info
+        gc.collect()
+        VIDEO_CACHE[video_id] = {"data": result, "ts": time.time()}
+        VIDEO_CACHE.move_to_end(video_id)
+        _prune_caches()
+        return result
+
+
 @app.get("/")
 async def health():
+    _prune_caches()
     return {
         "status": "ok",
         "cookies_loaded": COOKIE_FILE_PATH is not None,
         "cookie_lines": COOKIE_LINE_COUNT,
         "deno_found": os.path.exists(DENO_PATH),
+        "cached_streams": len(MEDIA_CACHE),
     }
 
 
 @app.get("/test/{video_id}")
 async def test_video(video_id: str, request: Request):
     try:
-        info = await asyncio.to_thread(_extract_video, video_id)
         host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-        res = _build_player_response(info, f"https://{host}")
+        res = await _get_or_extract_player(video_id, f"https://{host}")
         return {
             "ok": True,
             "title": res["videoDetails"]["title"],
@@ -241,7 +338,7 @@ async def proxy_media(token: str, request: Request):
     elif range_hdr:
         headers["Range"] = range_hdr
 
-    client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
+    client = _get_client()
     req = client.build_request("GET", target_url, headers=headers)
     upstream = await client.send(req, stream=True)
 
@@ -259,7 +356,6 @@ async def proxy_media(token: str, request: Request):
                 yield chunk
         finally:
             await upstream.aclose()
-            await client.aclose()
 
     return StreamingResponse(body_stream(), status_code=out_status, headers=out_headers)
 
@@ -277,10 +373,9 @@ async def proxy_youtubei(path: str, request: Request):
 
         if video_id:
             try:
-                info = await asyncio.to_thread(_extract_video, video_id)
                 host = request.headers.get("x-forwarded-host") or request.headers.get("host")
                 public_base = f"https://{host}"
-                result = _build_player_response(info, public_base)
+                result = await _get_or_extract_player(video_id, public_base)
                 return JSONResponse(result)
             except Exception as e:
                 return JSONResponse(
@@ -301,13 +396,13 @@ async def proxy_youtubei(path: str, request: Request):
             continue
         fwd_headers[k] = v
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
-        resp = await client.request(
-            request.method,
-            upstream_url,
-            content=raw_body,
-            headers=fwd_headers,
-        )
+    client = _get_client()
+    resp = await client.request(
+        request.method,
+        upstream_url,
+        content=raw_body,
+        headers=fwd_headers,
+    )
 
     out_headers = {}
     if "content-type" in resp.headers:
