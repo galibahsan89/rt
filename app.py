@@ -2,9 +2,10 @@ import os
 import time
 import uuid
 import base64
+import shutil
 import tempfile
 import asyncio
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 
 import httpx
 import yt_dlp
@@ -17,7 +18,10 @@ YT_API_BASE = "https://www.youtube.com/youtubei/v1"
 MEDIA_CACHE: Dict[str, Dict[str, Any]] = {}
 CACHE_TTL = 3600  # 1 hour
 
+DENO_PATH = shutil.which("deno") or "/usr/local/bin/deno"
+
 COOKIE_FILE_PATH: Optional[str] = None
+COOKIE_LINE_COUNT: int = 0
 _cookies_env = os.environ.get("YT_COOKIES", "").strip()
 _cookies_b64 = os.environ.get("YT_COOKIES_B64", "").strip()
 if _cookies_b64:
@@ -26,10 +30,18 @@ if _cookies_b64:
     except Exception:
         pass
 if _cookies_env:
-    fd, path = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(_cookies_env)
-    COOKIE_FILE_PATH = path
+    # Handle escaped \n if pasted into a single-line env var box
+    if "\n" not in _cookies_env and "\\n" in _cookies_env:
+        _cookies_env = _cookies_env.replace("\\n", "\n")
+    lines = [ln for ln in _cookies_env.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    COOKIE_LINE_COUNT = len(lines)
+    if COOKIE_LINE_COUNT > 0:
+        if not _cookies_env.startswith("# Netscape HTTP Cookie File"):
+            _cookies_env = "# Netscape HTTP Cookie File\n" + _cookies_env
+        fd, path = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(_cookies_env + "\n")
+        COOKIE_FILE_PATH = path
 
 
 def _prune_cache() -> None:
@@ -40,20 +52,48 @@ def _prune_cache() -> None:
 
 
 def _extract_video(video_id: str) -> Dict[str, Any]:
-    ydl_opts: Dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "extract_flat": False,
-    }
-    if COOKIE_FILE_PATH:
-        ydl_opts["cookiefile"] = COOKIE_FILE_PATH
-
     url = f"https://www.youtube.com/watch?v={video_id}"
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    return info
+    js_rt = {"deno": {"path": DENO_PATH}} if os.path.exists(DENO_PATH) else {}
+
+    # Ordered fallback strategies: default (with Deno+EJS), then explicit clients
+    attempts: List[Dict[str, Any]] = [
+        {"use_cookies": True, "clients": None},
+        {"use_cookies": True, "clients": ["tv", "web_embedded", "mweb"]},
+        {"use_cookies": False, "clients": ["tv_simply", "visionos", "android_vr", "ios_producer"]},
+        {"use_cookies": False, "clients": ["web_embedded", "tv", "mweb"]},
+    ]
+
+    last_err: Optional[Exception] = None
+    for att in attempts:
+        if att["use_cookies"] and not COOKIE_FILE_PATH:
+            continue
+        ydl_opts: Dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "extract_flat": False,
+            "remote_components": ["ejs:github"],
+        }
+        if js_rt:
+            ydl_opts["js_runtimes"] = js_rt
+        if att["use_cookies"] and COOKIE_FILE_PATH:
+            ydl_opts["cookiefile"] = COOKIE_FILE_PATH
+        if att["clients"]:
+            ydl_opts["extractor_args"] = {"youtube": {"player_client": att["clients"]}}
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and info.get("formats"):
+                return info
+        except Exception as e:
+            last_err = e
+            continue
+
+    if last_err:
+        raise last_err
+    raise RuntimeError("No playable formats returned")
 
 
 def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, Any]:
@@ -67,7 +107,6 @@ def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, 
     formats = info.get("formats") or []
     adaptive = []
 
-    # Collect H.264 MP4 video streams <= 360p (prioritizing 144p/240p) + AAC M4A audio
     video_candidates = []
     audio_candidates = []
 
@@ -91,7 +130,6 @@ def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, 
             abr = float(f.get("abr") or f.get("tbr") or 0)
             audio_candidates.append((abr, itag, f))
 
-    # Deduplicate by itag and keep 144p/240p/360p + best AAC (itag 140 preferred)
     video_candidates.sort(key=lambda x: x[0])
     audio_candidates.sort(key=lambda x: (0 if x[1] == 140 else 1, -x[0]))
 
@@ -158,7 +196,28 @@ def _build_player_response(info: Dict[str, Any], public_base: str) -> Dict[str, 
 
 @app.get("/")
 async def health():
-    return {"status": "ok", "cookies_loaded": COOKIE_FILE_PATH is not None}
+    return {
+        "status": "ok",
+        "cookies_loaded": COOKIE_FILE_PATH is not None,
+        "cookie_lines": COOKIE_LINE_COUNT,
+        "deno_found": os.path.exists(DENO_PATH),
+    }
+
+
+@app.get("/test/{video_id}")
+async def test_video(video_id: str, request: Request):
+    try:
+        info = await asyncio.to_thread(_extract_video, video_id)
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+        res = _build_player_response(info, f"https://{host}")
+        return {
+            "ok": True,
+            "title": res["videoDetails"]["title"],
+            "streams": len(res["streamingData"]["adaptiveFormats"]),
+            "itags": [f["itag"] for f in res["streamingData"]["adaptiveFormats"]],
+        }
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 
 @app.get("/m/{token}")
@@ -175,7 +234,6 @@ async def proxy_media(token: str, request: Request):
         )
     }
 
-    # RetroTube appends &range=START-END; also support standard Range header
     range_q = request.query_params.get("range")
     range_hdr = request.headers.get("range")
     if range_q:
@@ -187,7 +245,6 @@ async def proxy_media(token: str, request: Request):
     req = client.build_request("GET", target_url, headers=headers)
     upstream = await client.send(req, stream=True)
 
-    # RetroTube expects HTTP 200 for &range=START-END chunk fetches
     out_status = 200 if (range_q and upstream.status_code == 206) else upstream.status_code
     out_headers = {}
     for h in ("content-type", "content-length", "accept-ranges"):
@@ -211,7 +268,6 @@ async def proxy_media(token: str, request: Request):
 async def proxy_youtubei(path: str, request: Request):
     raw_body = await request.body()
 
-    # Intercept /v1/player to resolve streams via yt-dlp
     if path.rstrip("/") == "player":
         try:
             payload = await request.json()
@@ -236,7 +292,6 @@ async def proxy_youtubei(path: str, request: Request):
                     }
                 )
 
-    # Pass all other InnerTube calls (browse, search, next, account_menu, etc.) straight through
     qs = request.url.query
     upstream_url = f"{YT_API_BASE}/{path}" + (f"?{qs}" if qs else "")
     fwd_headers = {}
