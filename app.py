@@ -14,8 +14,7 @@ import yt_dlp
 from fastapi import FastAPI, Request, Response, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 
-# Cap Deno V8 heap so a single extraction never spikes past Render's 512 MB free tier
-os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=96")
+# Single-concurrency Semaphore(1) keeps RAM under Render 512 MB without starving Deno EJS
 
 app = FastAPI()
 
@@ -284,9 +283,10 @@ async def _get_or_extract_player(video_id: str, public_base: str) -> Dict[str, A
         result = _build_player_response(info, public_base)
         del info
         gc.collect()
-        VIDEO_CACHE[video_id] = {"data": result, "ts": time.time()}
-        VIDEO_CACHE.move_to_end(video_id)
-        _prune_caches()
+        if result.get("streamingData", {}).get("adaptiveFormats"):
+            VIDEO_CACHE[video_id] = {"data": result, "ts": time.time()}
+            VIDEO_CACHE.move_to_end(video_id)
+            _prune_caches()
         return result
 
 
