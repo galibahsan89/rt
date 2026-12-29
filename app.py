@@ -94,11 +94,12 @@ def _extract_video(video_id: str) -> Dict[str, Any]:
     url = f"https://www.youtube.com/watch?v={video_id}"
     js_rt = {"deno": {"path": DENO_PATH}} if os.path.exists(DENO_PATH) else {}
 
+    # Skip blocked HTML watch pages on API-first clients for faster, lower-RAM extraction
     attempts: List[Dict[str, Any]] = [
-        {"use_cookies": True, "clients": None},
-        {"use_cookies": True, "clients": ["tv", "web_embedded", "mweb"]},
-        {"use_cookies": False, "clients": ["tv_simply", "visionos", "android_vr", "ios_producer"]},
-        {"use_cookies": False, "clients": ["web_embedded", "tv", "mweb"]},
+        {"use_cookies": True, "clients": ["tv", "mweb"], "skip_web": True},
+        {"use_cookies": False, "clients": ["android_vr", "tv_simply", "ios"], "skip_web": True},
+        {"use_cookies": True, "clients": None, "skip_web": False},
+        {"use_cookies": False, "clients": ["web_embedded", "tv"], "skip_web": False},
     ]
 
     last_err: Optional[Exception] = None
@@ -111,14 +112,21 @@ def _extract_video(video_id: str) -> Dict[str, Any]:
             "skip_download": True,
             "noplaylist": True,
             "extract_flat": False,
+            "socket_timeout": 12,
+            "retries": 1,
             "remote_components": ["ejs:github"],
         }
         if js_rt:
             ydl_opts["js_runtimes"] = js_rt
         if att["use_cookies"] and COOKIE_FILE_PATH:
             ydl_opts["cookiefile"] = COOKIE_FILE_PATH
+        yt_args: Dict[str, Any] = {}
         if att["clients"]:
-            ydl_opts["extractor_args"] = {"youtube": {"player_client": att["clients"]}}
+            yt_args["player_client"] = att["clients"]
+        if att.get("skip_web"):
+            yt_args["player_skip"] = ["webpage", "configs"]
+        if yt_args:
+            ydl_opts["extractor_args"] = {"youtube": yt_args}
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -299,6 +307,7 @@ async def health():
         "cookie_lines": COOKIE_LINE_COUNT,
         "deno_found": os.path.exists(DENO_PATH),
         "cached_streams": len(MEDIA_CACHE),
+        "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
     }
 
 
